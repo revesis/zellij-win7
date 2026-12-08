@@ -6,20 +6,19 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, GetMonitorInfoW, MonitorFromPoint, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, GetCursorPos, GetWindowLongPtrW, PostMessageW, RegisterClassExW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, GWLP_USERDATA,
-    HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, SM_CXSMICON,
-    TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_NULL,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    DestroyMenu, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, PostMessageW,
+    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    TrackPopupMenu, GWLP_USERDATA, HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    WM_CLOSE, WM_CONTEXTMENU, WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use super::{find_action, menu, Anchor, MenuEntry, Tray, TrayEvent, TrayEvents};
@@ -66,8 +65,33 @@ fn light_taskbar() -> bool {
     read == 0 && value == 1
 }
 
+type GetDpiForSystemFn = unsafe extern "system" fn() -> u32;
+type GetSystemMetricsForDpiFn = unsafe extern "system" fn(i32, u32) -> i32;
+
+// The per-DPI metrics API arrived in Windows 10 1607. Resolving it at runtime
+// keeps the executable loadable on older Windows (a static import fails with
+// STATUS_ENTRYPOINT_NOT_FOUND), where we fall back to plain GetSystemMetrics.
+fn dpi_metric(index: i32) -> i32 {
+    unsafe {
+        let user32: [u16; 11] = [117, 115, 101, 114, 51, 50, 46, 100, 108, 108, 0]; // "user32.dll\0"
+        let module = GetModuleHandleW(user32.as_ptr());
+        if !module.is_null() {
+            let get_dpi_for_system = std::mem::transmute::<_, Option<GetDpiForSystemFn>>(
+                GetProcAddress(module, b"GetDpiForSystem\0".as_ptr()),
+            );
+            let get_metrics_for_dpi = std::mem::transmute::<_, Option<GetSystemMetricsForDpiFn>>(
+                GetProcAddress(module, b"GetSystemMetricsForDpi\0".as_ptr()),
+            );
+            if let (Some(dpi), Some(metrics)) = (get_dpi_for_system, get_metrics_for_dpi) {
+                return metrics(index, dpi());
+            }
+        }
+        GetSystemMetrics(index)
+    }
+}
+
 fn icon_size() -> u32 {
-    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
+    let size = dpi_metric(SM_CXSMICON);
     if size > 0 {
         size as u32
     } else {

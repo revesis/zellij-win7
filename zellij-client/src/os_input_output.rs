@@ -77,15 +77,100 @@ pub trait AsyncSignals: Send {
 }
 
 pub(crate) fn get_terminal_size() -> Size {
-    match crossterm::terminal::size() {
-        Ok((cols, rows)) => {
-            // fallback to default values when rows/cols == 0: https://github.com/zellij-org/zellij/issues/1551
-            let rows = if rows != 0 { rows as usize } else { 24 };
-            let cols = if cols != 0 { cols as usize } else { 80 };
-            Size { rows, cols }
-        },
-        Err(_) => Size { rows: 24, cols: 80 },
+    // A zero dimension means "unknown" (https://github.com/zellij-org/zellij/issues/1551).
+    let from_console = if console_size_is_trustworthy() {
+        crossterm::terminal::size()
+            .ok()
+            .map(|(cols, rows)| (cols as usize, rows as usize))
+            .filter(|(cols, rows)| *cols > 0 && *rows > 0)
+    } else {
+        None
+    };
+    let size = match from_console {
+        Some((cols, rows)) => Size { rows, cols },
+        None => host_terminal_size_fallback(),
+    };
+    #[cfg(windows)]
+    {
+        // One-shot diagnostic: the Windows size sources are easy to get wrong and
+        // impossible to see from the outside (a wrong answer here only shows up as a
+        // layout that does not fill the window).
+        static LOGGED_SIZE_SOURCES: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if LOGGED_SIZE_SOURCES.set(()).is_ok() {
+            log::info!(
+                "host terminal size: console={:?}, COLUMNS={:?}, LINES={:?}, reported by \
+                 terminal={:?} -> {}x{}",
+                from_console,
+                std::env::var("COLUMNS").ok(),
+                std::env::var("LINES").ok(),
+                crate::os_input_output_windows::host_terminal_size(),
+                size.cols,
+                size.rows,
+            );
+        }
     }
+    size
+}
+
+/// Whether `crossterm::terminal::size()` describes the terminal the user is looking at.
+///
+/// On Windows, mintty (Git Bash) hands the process a hidden console for Windows-API
+/// compatibility, so crossterm reads *that* console — always its 80x25 default —
+/// instead of the window on screen. A console that will not accept a mode change is
+/// not the one we are attached to, so its idea of the size is ignored.
+#[cfg(windows)]
+fn console_size_is_trustworthy() -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE};
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut mode: u32 = 0;
+    (unsafe { GetConsoleMode(handle, &mut mode) }) != 0
+}
+
+#[cfg(not(windows))]
+fn console_size_is_trustworthy() -> bool {
+    true
+}
+
+/// The size to assume when the console API reports nothing.
+///
+/// On Windows there is no console inside mintty (Git Bash / MSYS2 terminals), so
+/// `GetConsoleScreenBufferInfo` — what `crossterm::terminal::size()` uses — fails
+/// and zellij would lay itself out as 80x24 in the corner of a much larger window.
+/// mintty exports the size of its window in `COLUMNS`/`LINES`.
+fn host_terminal_size_fallback() -> Size {
+    #[cfg(windows)]
+    {
+        // Answered by `stty size` (see `pty_terminal_size`): inside mintty there is no
+        // console and no resize notification, so the client asks the pty itself and polls
+        // it, which also makes live resizes visible.
+        if let Some(size) = crate::os_input_output_windows::pty_terminal_size() {
+            return size;
+        }
+        if let Some(size) = size_from_env() {
+            return size;
+        }
+    }
+    Size { rows: 24, cols: 80 }
+}
+
+#[cfg(windows)]
+fn size_from_env() -> Option<Size> {
+    let dimension = |name: &str| {
+        std::env::var(name)
+            .ok()?
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|value| *value > 0)
+    };
+    Some(Size {
+        rows: dimension("LINES")?,
+        cols: dimension("COLUMNS")?,
+    })
 }
 
 #[derive(Clone)]

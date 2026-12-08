@@ -6,8 +6,127 @@ use async_trait::async_trait;
 
 use std::io;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use zellij_utils::ipc::{IpcReceiverWithContext, IpcSenderWithContext};
+use zellij_utils::pane_size::Size;
+
+/// The host terminal's text area size, as last reported by `CSI 18 t`.
+///
+/// Inside mintty there is no console to ask for the window size and Windows never
+/// delivers a resize notification, so the stdin loop polls the terminal with
+/// `CSI 18 t` and the answer is remembered here for `get_terminal_size()`.
+static HOST_TERMINAL_SIZE: OnceLock<std::sync::Mutex<Option<Size>>> = OnceLock::new();
+
+pub(crate) fn note_host_terminal_size(size: Size) {
+    let cached = HOST_TERMINAL_SIZE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut cached = cached.lock().unwrap();
+    if *cached != Some(size) {
+        log::info!("host terminal reported size {}x{}", size.cols, size.rows);
+    }
+    *cached = Some(size);
+}
+
+pub(crate) fn host_terminal_size() -> Option<Size> {
+    HOST_TERMINAL_SIZE
+        .get()
+        .and_then(|cached| *cached.lock().unwrap())
+}
+
+/// The size of the pty this process is attached to, for the case where there is no
+/// usable console (mintty).
+///
+/// There is nothing for `crossterm` to ask (no console) and a terminal size query
+/// (`CSI 18 t`) is not an option either: inside mintty the reply is not delivered to a
+/// reader that is already blocked on the pty, which is exactly the state the client's
+/// stdin thread is in. A Cygwin `stty` can read the pty's window size directly, so it is
+/// asked once, at startup.
+pub(crate) fn pty_terminal_size() -> Option<Size> {
+    // A launcher that can see the pty (a Cygwin shell) can keep a `rows cols` file up to
+    // date; that is the only way to follow a resize, since nothing else tells a native
+    // process about it.
+    if let Some(size) = pty_size_from_file() {
+        note_host_terminal_size(size);
+        return Some(size);
+    }
+    if let Some(cached) = host_terminal_size() {
+        return Some(cached);
+    }
+    let size = pty_size_from_stty()?;
+    note_host_terminal_size(size);
+    Some(size)
+}
+
+/// Environment variable holding the path of the file the launcher keeps the pty size in
+/// (`rows cols` on one line), modelled on the one the vtty bridge uses.
+pub(crate) const HOST_SIZE_FILE_ENV_VAR: &str = "ZELLIJ_HOST_SIZE_FILE";
+
+fn pty_size_from_file() -> Option<Size> {
+    let path = std::env::var_os(HOST_SIZE_FILE_ENV_VAR)?;
+    let contents = std::fs::read_to_string(path).ok()?;
+    let mut fields = contents.split_whitespace();
+    let rows: usize = fields.next()?.parse().ok()?;
+    let cols: usize = fields.next()?.parse().ok()?;
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    Some(Size { rows, cols })
+}
+
+/// Ask a Cygwin/MSYS `stty` for the window size of the pty we are attached to.
+fn pty_size_from_stty() -> Option<Size> {
+    let stty = find_stty()?;
+    // The child inherits our stdin, which is the pty it should be asking about.
+    let output = std::process::Command::new(&stty)
+        .arg("size")
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let output = String::from_utf8_lossy(&output.stdout);
+    let mut fields = output.split_whitespace();
+    let rows: usize = fields.next()?.parse().ok()?;
+    let cols: usize = fields.next()?.parse().ok()?;
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    Some(Size { rows, cols })
+}
+
+/// Locate `stty.exe`.
+///
+/// PATH as a native process sees it is the MSYS one (`/usr/bin:...`), which Windows
+/// cannot use, so the usual MSYS/Git-for-Windows layout is probed as well — the shell
+/// that started us exports `EXEPATH` (`C:\Git\bin`) and `MINGW_PREFIX` (`C:/Git/mingw64`),
+/// one level below the installation root that holds `usr\bin\stty.exe`.
+fn find_stty() -> Option<PathBuf> {
+    if let Some(configured) = std::env::var_os("ZELLIJ_STTY") {
+        let configured = PathBuf::from(configured);
+        if configured.is_file() {
+            return Some(configured);
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for variable in ["EXEPATH", "MINGW_PREFIX", "MSYSTEM_PREFIX"] {
+        let Ok(prefix) = std::env::var(variable) else {
+            continue;
+        };
+        let prefix = PathBuf::from(prefix);
+        if let Some(root) = prefix.parent() {
+            candidates.push(root.join("usr").join("bin").join("stty.exe"));
+        }
+        candidates.push(prefix.join("stty.exe"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path).map(|dir| dir.join("stty.exe")));
+    }
+    candidates.push(PathBuf::from("stty.exe"));
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
 
 /// Whether zellij should use the VT byte path on Windows (raw stdin via
 /// `ReadFile` + termwiz/kitty parsing) instead of the native-console path
@@ -39,7 +158,7 @@ pub(crate) fn use_vt_path() -> bool {
 /// and listens to `tokio::signal::windows` for ctrl_c/ctrl_break/ctrl_close.
 pub(crate) struct AsyncSignalListener {
     interval: tokio::time::Interval,
-    last_size: (u16, u16),
+    last_size: Size,
     ctrl_c: tokio::signal::windows::CtrlC,
     ctrl_break: tokio::signal::windows::CtrlBreak,
     ctrl_close: tokio::signal::windows::CtrlClose,
@@ -47,7 +166,7 @@ pub(crate) struct AsyncSignalListener {
 
 impl AsyncSignalListener {
     pub fn new() -> io::Result<Self> {
-        let size = crossterm::terminal::size().unwrap_or((80, 24));
+        let size = crate::os_input_output::get_terminal_size();
         Ok(Self {
             interval: tokio::time::interval(std::time::Duration::from_millis(100)),
             last_size: size,
@@ -64,11 +183,10 @@ impl crate::os_input_output::AsyncSignals for AsyncSignalListener {
         loop {
             tokio::select! {
                 _ = self.interval.tick() => {
-                    if let Ok(new_size) = crossterm::terminal::size() {
-                        if new_size != self.last_size {
-                            self.last_size = new_size;
-                            return Some(SignalEvent::Resize);
-                        }
+                    let new_size = crate::os_input_output::get_terminal_size();
+                    if new_size != self.last_size {
+                        self.last_size = new_size;
+                        return Some(SignalEvent::Resize);
                     }
                 }
                 result = self.ctrl_c.recv() => {
@@ -96,7 +214,7 @@ impl crate::os_input_output::AsyncSignals for AsyncSignalListener {
 ///   Used when no receiver is provided or when the sender is dropped (VT reader
 ///   path).
 pub(crate) struct BlockingSignalIterator {
-    last_size: (u16, u16),
+    last_size: Size,
     resize_receiver: Option<std::sync::mpsc::Receiver<()>>,
 }
 
@@ -130,7 +248,7 @@ impl BlockingSignalIterator {
             return Err(io::Error::last_os_error());
         }
 
-        let size = crossterm::terminal::size().unwrap_or((80, 24));
+        let size = crate::os_input_output::get_terminal_size();
         Ok(Self {
             last_size: size,
             resize_receiver,
@@ -167,11 +285,10 @@ impl Iterator for BlockingSignalIterator {
                 // Poll mode: used on the VT reader path where crossterm's
                 // event::read() isn't used, so resize events don't come through
                 // the channel. Periodically compare the terminal size instead.
-                if let Ok(new_size) = crossterm::terminal::size() {
-                    if new_size != self.last_size {
-                        self.last_size = new_size;
-                        return Some(SignalEvent::Resize);
-                    }
+                let new_size = crate::os_input_output::get_terminal_size();
+                if new_size != self.last_size {
+                    self.last_size = new_size;
+                    return Some(SignalEvent::Resize);
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }

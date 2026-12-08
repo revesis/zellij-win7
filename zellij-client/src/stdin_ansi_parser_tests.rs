@@ -47,6 +47,25 @@ fn pixel_dimensions_character_cell_reply() {
 }
 
 #[test]
+fn text_area_size_reply() {
+    // CSI 8 ; rows ; cols t — the answer to the client's `CSI 18 t` size poll.
+    let mut parser = StdinAnsiParser::new();
+    let (replies, residue) = feed_once(&mut parser, b"\x1b[8;48;190t");
+    assert!(
+        residue.is_empty(),
+        "text-area-size reply should be fully consumed"
+    );
+    assert_eq!(replies.len(), 1);
+    match &replies[0] {
+        HostReply::TextAreaSize(size) => {
+            assert_eq!(size.rows, 48);
+            assert_eq!(size.cols, 190);
+        },
+        other => panic!("unexpected reply: {:?}", other),
+    }
+}
+
+#[test]
 fn background_color_reply() {
     let mut parser = StdinAnsiParser::new();
     let (replies, residue) = feed_once(&mut parser, b"\x1b]11;rgb:0000/0000/0000\x1b\\");
