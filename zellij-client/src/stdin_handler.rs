@@ -1,10 +1,8 @@
 use crate::keyboard_parser::{KittyKeyboardParser, KittyParseOutcome};
 use crate::os_input_output::{ClientOsApi, STDIN_EOF};
-#[cfg(windows)]
-use crate::os_input_output_windows::use_vt_path;
 use crate::stdin_ansi_parser::{HostReply, PendingPartial, StdinAnsiParser};
 #[cfg(windows)]
-use crate::stdin_handler_windows::enable_vt_input;
+use crate::stdin_handler_windows::vt_stdin_reader_available;
 use crate::InputInstruction;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,7 +27,18 @@ pub(crate) fn stdin_loop(
     // and the native-console path (crossterm INPUT_RECORDs) early, before the
     // startup ANSI query below. See `use_vt_path()` for the trigger conditions.
     #[cfg(windows)]
-    let use_vt_reader = use_vt_path() && enable_vt_input();
+    let use_vt_reader = vt_stdin_reader_available();
+    #[cfg(windows)]
+    log::info!(
+        "stdin path: {}, TERM={:?}, WT_SESSION={}",
+        if use_vt_reader {
+            "VT byte reader"
+        } else {
+            "native console (crossterm)"
+        },
+        std::env::var("TERM").ok(),
+        std::env::var("WT_SESSION").is_ok(),
+    );
 
     // Send the startup host query string so the host terminal replies
     // with its live pixel dimensions, fg/bg, sync-output support, and
@@ -121,14 +130,32 @@ pub(crate) fn stdin_loop(
         });
     let mut needs_finalization = false;
     let mut reply_in_progress_since: Option<Instant> = None;
+    // On Windows a resized window never reaches the client: there is no SIGWINCH for a
+    // native process, and a terminal emulator without a Win32 console (mintty) delivers
+    // no console resize event either. So the host terminal is asked for its text area
+    // size (`CSI 18 t`, answered with `CSI 8 ; rows ; cols t`) while the input is idle;
+    // the reply is classified by the parser above and cached via
+    // `note_host_terminal_size`, which the client's signal listener then notices.
+    #[cfg(windows)]
+    const HOST_SIZE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+    #[cfg(windows)]
+    let mut last_host_size_poll = Instant::now();
     'stdin: loop {
-        match if needs_finalization {
+        #[cfg(windows)]
+        let received = stdin_rx.recv_timeout(if needs_finalization {
+            LONE_ESC_FLUSH_INTERVAL
+        } else {
+            HOST_SIZE_POLL_INTERVAL
+        });
+        #[cfg(not(windows))]
+        let received = if needs_finalization {
             stdin_rx.recv_timeout(LONE_ESC_FLUSH_INTERVAL)
         } else {
             stdin_rx
                 .recv()
                 .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-        } {
+        };
+        match received {
             Ok(result) => {
                 match result {
                     Ok(buf) => {
@@ -140,6 +167,16 @@ pub(crate) fn stdin_loop(
                             let parse_output = p.feed(&buf);
                             (parse_output, p.is_exit_draining())
                         };
+                        if !buf.is_empty() {
+                            static FIRST_CHUNK: std::sync::OnceLock<()> =
+                                std::sync::OnceLock::new();
+                            if FIRST_CHUNK.set(()).is_ok() {
+                                log::info!(
+                                    "first stdin bytes came from the terminal ({} bytes)",
+                                    buf.len()
+                                );
+                            }
+                        }
                         if exit_draining {
                             current_buffer.clear();
                             needs_finalization = false;
@@ -280,6 +317,16 @@ pub(crate) fn stdin_loop(
                 }
             },
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                #[cfg(windows)]
+                {
+                    use std::io::Write;
+                    if last_host_size_poll.elapsed() >= HOST_SIZE_POLL_INTERVAL {
+                        last_host_size_poll = Instant::now();
+                        let mut stdout = std::io::stdout();
+                        let _ = stdout.write_all(b"\x1b[18t");
+                        let _ = stdout.flush();
+                    }
+                }
                 if stdin_ansi_parser.lock().unwrap().is_exit_draining() {
                     needs_finalization = false;
                     reply_in_progress_since = None;

@@ -28,7 +28,7 @@ use std::{
     env,
     fs::File,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -82,18 +82,100 @@ pub fn env_value(pane_env: &PaneEnv, name: &str) -> Option<String> {
     }
 }
 
+/// Translate an MSYS/Cygwin-style path (`/c/Users/me`, `/usr/bin/bash.exe`, `/usr/bin`)
+/// into the Windows path it designates, or `None` when it is not one or does not exist.
+///
+/// Git Bash hands out values like `SHELL=/usr/bin/bash.exe` and `PATH` entries such
+/// as `/usr/bin`; Windows reads those as drive-relative paths, so a command given
+/// that way never resolves to a file.
+#[cfg(windows)]
+fn unix_path_to_windows(path: &Path, pane_env: &PaneEnv) -> Option<PathBuf> {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if !text.starts_with('/') || text.starts_with("//") {
+        return None;
+    }
+    let body = text.trim_start_matches('/');
+    if body.is_empty() {
+        return None;
+    }
+    let mut components = body.splitn(2, '/');
+    let head = components.next().unwrap_or("");
+    // `/c/Git/bin` is `C:\Git\bin`.
+    if head.len() == 1 && head.chars().all(|c| c.is_ascii_alphabetic()) {
+        let drive = head.to_ascii_uppercase();
+        let tail = components.next().unwrap_or("").replace('/', "\\");
+        let candidate = PathBuf::from(format!("{}:\\{}", drive, tail));
+        return if candidate.exists() {
+            Some(candidate)
+        } else {
+            None
+        };
+    }
+    // `/usr/bin/bash.exe`, `/bin/sh`, `/mingw64/bin/foo`: under the MSYS root.
+    let candidate = msys_root(pane_env)?.join(body.replace('/', "\\"));
+    if candidate.exists() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// The installation root of the MSYS/Cygwin environment the shell came from, taken
+/// from the `MINGW_PREFIX`/`MSYSTEM_PREFIX`/`EXEPATH` values its shell exports.
+#[cfg(windows)]
+fn msys_root(pane_env: &PaneEnv) -> Option<PathBuf> {
+    let prefix = ["MINGW_PREFIX", "MSYSTEM_PREFIX", "EXEPATH"]
+        .iter()
+        .find_map(|name| env_value(pane_env, name))?;
+    let mut root = PathBuf::from(prefix);
+    if root.to_string_lossy().starts_with('/') {
+        // An MSYS-style prefix would need the same translation; not worth chasing.
+        return None;
+    }
+    // `C:/Git/mingw64` and `C:\Git\bin` both sit one or two levels below the root.
+    for _ in 0..3 {
+        let last = root
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase());
+        match last.as_deref() {
+            Some("bin") | Some("usr") | Some("local") | Some("mingw64") | Some("mingw32")
+            | Some("clang64") | Some("ucrt64") => {
+                if !root.pop() {
+                    break;
+                }
+            },
+            _ => break,
+        }
+    }
+    if root.is_dir() {
+        Some(root)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn host_path(path: &Path, pane_env: &PaneEnv) -> PathBuf {
+    unix_path_to_windows(path, pane_env).unwrap_or_else(|| path.to_path_buf())
+}
+
+#[cfg(not(windows))]
+fn host_path(path: &Path, _pane_env: &PaneEnv) -> PathBuf {
+    path.to_path_buf()
+}
+
 /// Resolve a command to its absolute path, searching the working directory,
 /// then PATH (and PATHEXT on Windows).
 pub(crate) fn resolve_command(cmd: &RunCommand, pane_env: &PaneEnv) -> Option<PathBuf> {
-    let command = &cmd.command;
+    let command = host_path(&cmd.command, pane_env);
     match cmd.cwd.as_ref() {
         Some(cwd) => {
-            if let Some(resolved) = find_executable(&cwd.join(command)) {
+            if let Some(resolved) = find_executable(&cwd.join(&command)) {
                 return Some(resolved);
             }
         },
         None => {
-            if let Some(resolved) = find_executable(command) {
+            if let Some(resolved) = find_executable(&command) {
                 return Some(resolved);
             }
         },
@@ -104,7 +186,8 @@ pub(crate) fn resolve_command(cmd: &RunCommand, pane_env: &PaneEnv) -> Option<Pa
     };
     if let Some(paths) = paths {
         for path in env::split_paths(&paths) {
-            if let Some(resolved) = find_executable(&path.join(command)) {
+            let path = host_path(&path, pane_env);
+            if let Some(resolved) = find_executable(&path.join(&command)) {
                 return Some(resolved);
             }
         }

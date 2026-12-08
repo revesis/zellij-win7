@@ -390,6 +390,15 @@ impl InputHandler {
                     .send_client_instructions
                     .send(ClientInstruction::HostProgramStatusSupported);
             },
+            AnsiStdinInstruction::TextAreaSize(host_size) => {
+                // Reply to the client's own `CSI 18 t` poll. On Windows this is the only
+                // way to learn a resize (no console inside mintty, no SIGWINCH); Unix gets
+                // resizes from SIGWINCH and the terminal-size ioctl instead.
+                #[cfg(windows)]
+                crate::os_input_output_windows::note_host_terminal_size(host_size);
+                #[cfg(not(windows))]
+                let _ = host_size;
+            },
         }
     }
     fn handle_nested_session_frame_from_host(&mut self, payload_bytes: Vec<u8>) {

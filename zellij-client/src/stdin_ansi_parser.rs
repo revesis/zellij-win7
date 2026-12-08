@@ -15,7 +15,7 @@ use zellij_utils::{
     data::HostTerminalThemeMode,
     ipc::PixelDimensions,
     nested_session,
-    pane_size::SizeInPixels,
+    pane_size::{Size, SizeInPixels},
     vendored::termwiz::input::{InputEvent, InputParser},
 };
 
@@ -69,6 +69,9 @@ pub enum HostReply {
     SixelSupport(bool),
     GraphemeClusterMode(u8),
     ProgramStatusSupport,
+    /// Reply to `CSI 18 t`: the host terminal's text area size, as
+    /// `CSI 8 ; rows ; cols t`.
+    TextAreaSize(Size),
 }
 
 /// Retained alias for the pre-refactor type name used by other modules in
@@ -111,14 +114,16 @@ impl HostReply {
     /// Classify a CSI-based report (the full raw sequence including the
     /// leading `ESC [`) into a `HostReply`, if possible.
     ///
-    /// Recognised final bytes: `t` (pixel-dims reply, `CSI 4/6 ; H ; W t`),
-    /// `y` (DECRPM reply to `CSI ?2026$p` — sync-output support
-    /// advertisement).
+    /// Recognised final bytes: `t` (pixel-dims reply, `CSI 4/6 ; H ; W t`, and
+    /// text-area-size reply, `CSI 8 ; rows ; cols t`), `y` (DECRPM reply to
+    /// `CSI ?2026$p` — sync-output support advertisement).
     pub fn from_csi_report(raw: &[u8]) -> Option<HostReply> {
         let s = std::str::from_utf8(raw).ok()?;
         lazy_static! {
             // <ESC>[4;H;Wt or <ESC>[6;H;Wt
             static ref PIX_RE: Regex = Regex::new(r"^\u{1b}\[(\d+);(\d+);(\d+)t$").unwrap();
+            // <ESC>[8;rows;colst — reply to CSI 18 t (text area size in cells)
+            static ref TEXT_AREA_RE: Regex = Regex::new(r"^\u{1b}\[8;(\d+);(\d+)t$").unwrap();
             // <ESC>[?2026;Ny — DECRPM reply for sync-output (VT mode 2026)
             static ref SYNC_RE: Regex = Regex::new(r"^\u{1b}\[\?2026;([0-4])\$y$").unwrap();
             // <ESC>[?997;1n (dark) / <ESC>[?997;2n (light) — DSR 997 reply
@@ -152,6 +157,14 @@ impl HostReply {
                 })),
                 _ => None,
             };
+        }
+        if let Some(caps) = TEXT_AREA_RE.captures(s) {
+            let rows: usize = caps[1].parse().ok()?;
+            let cols: usize = caps[2].parse().ok()?;
+            if rows == 0 || cols == 0 {
+                return None;
+            }
+            return Some(HostReply::TextAreaSize(Size { rows, cols }));
         }
         if let Some(caps) = SYNC_RE.captures(s) {
             let code: usize = caps[1].parse().ok()?;

@@ -66,6 +66,27 @@ pub(crate) fn enable_vt_input() -> bool {
     }
 }
 
+/// Whether stdin should be read as raw VT bytes.
+///
+/// A terminal emulator that exports `TERM` (`use_vt_path`) delivers the same byte
+/// stream whether or not it is a Windows console, so the byte reader is used either
+/// way; switching the console into `ENABLE_VIRTUAL_TERMINAL_INPUT` is best effort.
+/// Inside mintty there is no console to switch, and the pty has to be put into raw
+/// mode by `stty raw -echo` instead, which a native process cannot do itself.
+pub(crate) fn vt_stdin_reader_available() -> bool {
+    if !crate::os_input_output_windows::use_vt_path() {
+        return false;
+    }
+    if enable_vt_input() {
+        return true;
+    }
+    log::info!(
+        "stdin is not a Windows console (mintty-style pty), reading raw VT bytes; the \
+         terminal has to be in raw mode, e.g. start zellij as `stty raw -echo; zellij`"
+    );
+    true
+}
+
 /// Restore the console input mode that was saved by `enable_vt_input()`.
 ///
 /// `crossterm::terminal::disable_raw_mode()` only adds back LINE_INPUT,
