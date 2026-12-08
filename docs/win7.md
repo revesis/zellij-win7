@@ -83,6 +83,10 @@ C:\Git\usr\bin\
   zellij-pty-helper.exe
 ```
 
+`spoof.dll` is not part of this repository: it is built from the vtty repo
+(<https://github.com/revesis/vtty>) with `./build.sh` (needs MinGW-w64 gcc) and copied
+next to `zellij-bin.exe`. `winpty.dll` comes with Git for Windows.
+
 ## Panes: backend selection
 
 | Child | Backend |
