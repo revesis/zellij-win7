@@ -4,6 +4,11 @@ This branch (`win7`) keeps Zellij running on Windows 7. Upstream targets Windows
 because it relies on ConPTY and on the process having a real console; neither exists
 here, so the work below is deliberately kept out of `main`.
 
+This is a personal fork: upstream does not support Windows 7 and is unlikely to take
+these changes. Paths such as `C:\3rd_part\bin` or `/c/rust-win7` are the author's
+local layout - substitute your own. Zellij is MIT licensed; `LICENSE.md` applies
+unchanged to this branch.
+
 `main` mirrors `zellij-org/zellij`, so updating is a plain rebase:
 
 ```sh
