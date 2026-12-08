@@ -4,3 +4,6 @@ target/
 .vim
 .idea
 .DS_Store
+
+# local editor/agent settings and scratch probes
+.claude/
